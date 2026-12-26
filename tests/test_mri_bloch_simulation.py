@@ -3,8 +3,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "skills/mri-bloch-simulation/scripts"))
 
+import building_blocks as bb  # noqa: E402
 import check_inversion  # noqa: E402
 import numpy as np  # noqa: E402
+import pypulseq as pp  # noqa: E402
+import pytest  # noqa: E402
+from check_sequence import check, play  # noqa: E402
 
 
 def test_the_example_and_its_checks():
@@ -30,3 +34,102 @@ def test_start_up_shots_in_the_reference():
     for _ in range(shots):
         mz = 1 - (1 - mz * np.cos(angle)) * e1
     assert abs(mz - steady) <= 0.0101 * (1 - steady)
+
+
+SYSTEM = pp.Opts(max_grad=30, grad_unit="mT/m", max_slew=120, slew_unit="T/m/s", B0=1.5)
+FAT = (0.288, 0.165, -220.0)
+RASTER = SYSTEM.grad_raster_time
+
+
+def wait(time):
+    return pp.make_delay(round(time / RASTER) * RASTER)
+
+
+def stir(tr, inversion, te=0.03, fov=0.16, n=16, late=0.0):
+    """A STIR spin echo with one line per TR. `late` moves the ADC by this many samples."""
+    r90 = pp.make_block_pulse(np.pi / 2, duration=0.4e-3, phase_offset=np.pi / 2, system=SYSTEM, use="excitation")
+    r180 = pp.make_block_pulse(np.pi, duration=0.8e-3, system=SYSTEM, use="refocusing")
+    gx, adc = bb.centred_readout(SYSTEM, fov, n, 250.0)
+    adc.delay += late * adc.dwell
+    before = pp.make_trapezoid("x", area=gx.area / 2, duration=2e-3, system=SYSTEM)
+    pulse = bb.adiabatic_inversion(SYSTEM)
+    ti = bb.null_ti(pulse, *FAT, tr, te / 2)
+    seq = pp.Sequence(SYSTEM)
+    for shot in range(n + 1):
+        gy = pp.make_trapezoid("y", area=(max(shot - 1, 0) - n // 2) / fov, duration=2e-3, system=SYSTEM)
+        blocks = [
+            (inversion,), (wait(ti - inversion.shape_dur / 2 - 0.2e-3),), (r90,), (before, pp.scale_grad(gy, -1)),
+            (wait(te / 2 - 0.2e-3 - 2e-3 - 0.4e-3),), (r180,), (wait(te / 2 - 0.4e-3 - pp.calc_duration(gx) / 2),),
+            (gx, adc) if shot else (gx,),
+        ]  # fmt: skip
+        used = sum(pp.calc_duration(*b) for b in blocks)
+        for block in [*blocks, (wait(tr - used),)]:
+            seq.add_block(*block)
+    return seq
+
+
+@pytest.mark.parametrize("tr", [0.8, 3.0])
+def test_the_parts_make_a_stir_without_faults(tr):
+    assert check(stir(tr, bb.adiabatic_inversion(SYSTEM)), 0.16, 16, dark=FAT) == []
+
+
+def test_the_checker_finds_a_hard_inversion_and_a_late_readout():
+    hard = pp.make_block_pulse(np.pi, duration=0.6e-3, system=SYSTEM, use="inversion")
+    assert "dark tissue, centre line" in check(stir(3.0, hard), 0.16, 16, dark=FAT)
+    assert check(stir(3.0, bb.adiabatic_inversion(SYSTEM), late=0.5), 0.16, 16, dark=FAT) == ["readout centre"]
+
+
+def spoiled(start_up=True, in_plane=False, flip=30, tr=0.05, te=8e-3, fov=0.2, n=16):
+    gx, adc = bb.centred_readout(SYSTEM, fov, n, 250.0)
+    before = pp.make_trapezoid("x", area=-gx.area / 2, duration=1e-3, system=SYSTEM)
+    axis, area = ("x", 2 * n / fov) if in_plane else ("z", 4 / 5e-3)
+    spoiler = pp.make_trapezoid(axis, area=area, duration=2e-3, system=SYSTEM)
+    first = bb.start_up_shots(flip, tr, 1.0) if start_up else 0
+    seq = pp.Sequence(SYSTEM)
+    for shot in range(first + n):
+        phase, line = bb.spoiling_phase(shot), max(shot - first, 0)
+        rf = pp.make_block_pulse(np.radians(flip), duration=0.4e-3, phase_offset=phase, system=SYSTEM, use="excitation")
+        gy = pp.make_trapezoid("y", area=(line - n // 2) / fov, duration=1e-3, system=SYSTEM)
+        adc.phase_offset = phase
+        blocks = [
+            (rf,), (before, gy), (wait(te - 0.2e-3 - 1e-3 - pp.calc_duration(gx) / 2),),
+            (gx, adc) if shot >= first else (gx,), (pp.scale_grad(gy, -1), spoiler),
+        ]  # fmt: skip
+        used = sum(pp.calc_duration(*b) for b in blocks)
+        for block in [*blocks, (wait(tr - used),)]:
+            seq.add_block(*block)
+    return seq
+
+
+def test_the_parts_make_a_gradient_echo_that_matches_the_formula():
+    t1, t2, e1, a = 0.83, 0.083, np.exp(-0.05 / 0.83), np.radians(30)
+    expected = np.sin(a) * (1 - e1) / (1 - e1 * np.cos(a)) * np.exp(-8e-3 / t2)
+    depths = bb.spin_depths(5e-3)
+    assert check(spoiled(), 0.2, 16, tissue=(t1, t2, 0.0), depths=depths, expected=expected) == []
+    assert check(spoiled(in_plane=True), 0.2, 16, tissue=(t1, t2, 0.0), expected=expected) == []
+    faults = check(spoiled(start_up=False), 0.2, 16, tissue=(t1, t2, 0.0), depths=depths, expected=expected)
+    assert "steady from the first line" in faults
+
+
+def test_play_gives_t2_decay():
+    a, b = (
+        abs(play(stir(3.0, bb.adiabatic_inversion(SYSTEM), te=te), [(0, 0, 0)], 1.0, 0.08)[-1]).max()
+        for te in (0.03, 0.05)
+    )
+    assert b / a == pytest.approx(np.exp(-0.02 / 0.08), rel=0.03)
+
+
+def test_a_pulse_on_the_fat_frequency_removes_fat_and_not_water():
+    """The direction in which spins and pulses turn must agree. KomaMRI gives 0.139 and 0.989 for these."""
+    left = {}
+    for shift in (-220.0, 220.0):
+        seq = pp.Sequence(SYSTEM)
+        pulse = dict(duration=10e-3, time_bw_product=2.0, freq_offset=shift, system=SYSTEM, use="saturation")
+        seq.add_block(pp.make_gauss_pulse(np.radians(100), **pulse))
+        seq.add_block(pp.make_trapezoid("x", area=960, system=SYSTEM))
+        seq.add_block(pp.make_block_pulse(np.pi / 2, duration=0.4e-3, system=SYSTEM, use="excitation"))
+        seq.add_block(pp.make_adc(8, dwell=2e-5, delay=2e-5, system=SYSTEM))
+        spins = [(x, 0, 0) for x in np.linspace(0, 1 / 96, 100, endpoint=False)]
+        left[shift] = [abs(play(seq, spins, *tissue))[0, 0] for tissue in (FAT, (0.9, 0.05, 0.0))]
+    assert left[-220.0] == pytest.approx([0.139, 0.989], abs=0.01)
+    assert min(left[220.0]) > 0.95

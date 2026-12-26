@@ -1,6 +1,6 @@
 # MRI Bloch simulation skill
 
-An agent skill for building MRI pulse sequences with [PyPulseq](https://github.com/imr-framework/pypulseq) and simulating them with [KomaMRI](https://github.com/JuliaHealth/KomaMRI.jl) from Python.
+An agent skill for building MRI pulse sequences with [PyPulseq](https://github.com/pulseq/pypulseq) and simulating them with [KomaMRI](https://github.com/JuliaHealth/KomaMRI.jl) from Python.
 
 ![Two simulated STIR images of a synthetic leg. With a hard inversion pulse, fat is bright and ghost rings cross the image. With an adiabatic pulse, fat is dark and the rings are gone.](docs/stir_stripes.png)
 
@@ -8,16 +8,35 @@ The same simulated STIR scan twice, on the same brightness scale. Only the inver
 
 | Skill | What it does |
 | --- | --- |
-| [`mri-bloch-simulation`](skills/mri-bloch-simulation/SKILL.md) | Plans, builds and checks sequences, and finds the cause of ringing, stripes, bright fat and spoilers that do nothing |
+| [`mri-bloch-simulation`](skills/mri-bloch-simulation/SKILL.md) | Gives an agent tested sequence parts, and a checker that finds faults PyPulseq's timing check can't see |
 
-It comes from building an MRI protocol learning tool, and covers problems that project had to solve:
+A sequence can pass `check_timing()`, give an image, and still be wrong. These faults come from building an MRI protocol learning tool, and coding agents make the same ones:
 
 - a hard inversion pulse that left fat signal, and stripes across the image;
 - readout samples half a step off the centre of k-space;
+- a gradient echo without start-up shots, whose first lines are several times too bright;
 - spoilers that need the right number of spin layers;
 - Julia crashes that were not crashes.
 
 For learning and research only, not for clinical use.
+
+## Check a sequence without an agent
+
+`check_sequence.py` is an ordinary Python file that needs only NumPy and PyPulseq:
+
+```python
+from check_sequence import check
+
+check(seq, fov=0.16, n=64, dark=(0.288, 0.165, -220.0))  # STIR: T1, T2 and off-resonance of fat
+```
+
+```text
+ok    timing: passes
+FAULT readout centre: sample 32 of the first readouts lies 0.50, 0.50, ... steps from k = 0 (more than 0.15 rings)
+FAULT dark tissue, centre line: 10.5% of full signal
+```
+
+Its signals agree with KomaMRI within 0.001 for a STIR with a hard and an adiabatic inversion, a spoiled gradient echo and spectral fat saturation (26 December 2026).
 
 ## Install
 
@@ -31,7 +50,9 @@ Or copy `skills/mri-bloch-simulation/` into your agent's skills folder, such as 
 
 ```text
 skills/mri-bloch-simulation/
-├── SKILL.md                      the order of work, symptoms and causes
+├── SKILL.md                      the steps, and what goes wrong without a warning
+├── scripts/building_blocks.py    parts to copy: adiabatic inversion, null TI, centred readout, start-up shots
+├── scripts/check_sequence.py     plays any PyPulseq sequence on a few spins and names its faults
 ├── references/formulas.md        null TI, steady state, SNR and fat shift
 ├── scripts/check_inversion.py    hard against adiabatic inversion, and spoiler layers
 └── scripts/single_spin_check.py  one spin through PyPulseq and KomaMRI, against theory

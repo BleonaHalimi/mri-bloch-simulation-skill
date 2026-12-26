@@ -15,6 +15,7 @@ IMPORTS = {
     "os",
     "pathlib",
     "pypulseq",
+    "statistics",
     "komamripy",
     "tempfile",
 }  # nothing else, so nothing that opens a connection
