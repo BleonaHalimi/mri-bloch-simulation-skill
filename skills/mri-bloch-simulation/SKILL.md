@@ -23,6 +23,7 @@ description: Tested building blocks and a fault checker for MRI pulse sequences 
    check(seq, fov=0.2, n=64, tissue=(0.5, 0.07, 0.0), depths=depths, expected=formula)  # gradient echo
    ```
 
+   A check takes seconds. These two settings are enough: don't write a simulator of your own to confirm it.
 4. Fix every `FAULT` and run it again. If one remains, say so first in your reply: the user can't see it in the image. Report the checker's numbers, and anything you did not check.
 
 ## What goes wrong without a warning

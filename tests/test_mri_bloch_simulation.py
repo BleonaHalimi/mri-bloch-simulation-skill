@@ -68,7 +68,7 @@ def stir(tr, inversion, te=0.03, fov=0.16, n=16, late=0.0):
     return seq
 
 
-@pytest.mark.parametrize("tr", [0.8, 3.0])
+@pytest.mark.parametrize("tr", [0.3, 0.8, 3.0])
 def test_the_parts_make_a_stir_without_faults(tr):
     assert check(stir(tr, bb.adiabatic_inversion(SYSTEM)), 0.16, 16, dark=FAT) == []
 
@@ -79,8 +79,9 @@ def test_the_checker_finds_a_hard_inversion_and_a_late_readout():
     assert check(stir(3.0, bb.adiabatic_inversion(SYSTEM), late=0.5), 0.16, 16, dark=FAT) == ["readout centre"]
 
 
-def spoiled(start_up=True, in_plane=False, flip=30, tr=0.05, te=8e-3, fov=0.2, n=16):
+def spoiled(start_up=True, in_plane=False, flip=30, tr=0.05, te=8e-3, echoes=1, fov=0.2, n=16):
     gx, adc = bb.centred_readout(SYSTEM, fov, n, 250.0)
+    back = pp.make_trapezoid("x", area=-gx.area, system=SYSTEM)
     before = pp.make_trapezoid("x", area=-gx.area / 2, duration=1e-3, system=SYSTEM)
     axis, area = ("x", 2 * n / fov) if in_plane else ("z", 4 / 5e-3)
     spoiler = pp.make_trapezoid(axis, area=area, duration=2e-3, system=SYSTEM)
@@ -93,6 +94,7 @@ def spoiled(start_up=True, in_plane=False, flip=30, tr=0.05, te=8e-3, fov=0.2, n
         adc.phase_offset = phase
         blocks = [
             (rf,), (before, gy), (wait(te - 0.2e-3 - 1e-3 - pp.calc_duration(gx) / 2),),
+            *[(gx, adc) if shot >= first else (gx,), (back,)] * (echoes - 1),
             (gx, adc) if shot >= first else (gx,), (pp.scale_grad(gy, -1), spoiler),
         ]  # fmt: skip
         used = sum(pp.calc_duration(*b) for b in blocks)
@@ -133,3 +135,9 @@ def test_a_pulse_on_the_fat_frequency_removes_fat_and_not_water():
         left[shift] = [abs(play(seq, spins, *tissue))[0, 0] for tissue in (FAT, (0.9, 0.05, 0.0))]
     assert left[-220.0] == pytest.approx([0.139, 0.989], abs=0.01)
     assert min(left[220.0]) > 0.95
+
+
+def test_several_echoes_per_line():
+    assert check(spoiled(echoes=3, in_plane=True), 0.2, 16, tissue=(0.83, 0.083, 0.0)) == []
+    late = check(spoiled(echoes=3, in_plane=True, start_up=False), 0.2, 16, tissue=(0.83, 0.083, 0.0))
+    assert late == ["steady from the first line"]

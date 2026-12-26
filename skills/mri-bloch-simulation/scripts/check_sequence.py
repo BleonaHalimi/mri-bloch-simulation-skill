@@ -38,64 +38,81 @@ def _turns(block, duration):
     return result
 
 
+def _pulse(rf, areas, where, t1, t2, off_hz, step):
+    """What an RF pulse does to each spin, as (matrix, vector): m becomes matrix @ m + vector. For phase offset 0."""
+    # The columns are the three directions of m, and the recovery that is added whatever m is.
+    m = np.tile(np.eye(3, 4), (len(where), 1, 1))
+    count = max(25, int(np.ceil(rf.shape_dur / step)))
+    dt = rf.shape_dur / count
+    times = (np.arange(count) + 0.5) * dt
+    wave = np.interp(times, rf.t, rf.signal.real) + 1j * np.interp(times, rf.t, rf.signal.imag)
+    # Spins here turn by exp(-i 2 pi f t), as in KomaMRI, so a pulse aimed at f must turn the same way.
+    wave = wave * np.exp(-2j * np.pi * rf.freq_offset * times)
+    edges = rf.delay + np.arange(count + 1) * dt
+    along = sum(np.diff(area(edges))[None, :] * where[:, i : i + 1] for i, area in enumerate(areas)) / dt + off_hz
+    decay, recovery = np.exp(-dt / t2), np.exp(-dt / t1)
+    for sample, z in zip(wave, along.T, strict=True):
+        field = np.stack([np.full(len(z), sample.real), np.full(len(z), sample.imag), z], axis=1)
+        size = np.maximum(np.sqrt((field**2).sum(axis=1)), 1e-12)
+        x, y, z = (field / size[:, None]).T[:, :, None]
+        cos, sin = np.cos(2 * np.pi * dt * size)[:, None], np.sin(2 * np.pi * dt * size)[:, None]
+        a, b, c = m[:, 0], m[:, 1], m[:, 2]
+        dot = (x * a + y * b + z * c) * (1 - cos)
+        m = np.stack(
+            [
+                (a * cos - (y * c - z * b) * sin + x * dot) * decay,
+                (b * cos - (z * a - x * c) * sin + y * dot) * decay,
+                (c * cos - (x * b - y * a) * sin + z * dot) * recovery,
+            ],
+            axis=1,
+        )
+        m[:, 2, 3] += 1 - recovery
+    return m[:, :, :3], m[:, :, 3]
+
+
 def play(seq, positions, t1, t2, off_hz=0.0, step=10e-6):
     """Mean signal of spins at `positions` [spin, xyz] (m), as [readout, sample], with the ADC phase removed."""
     where = np.atleast_2d(np.asarray(positions, float))
-    m = np.zeros((len(where), 3))
-    m[:, 2] = 1.0
-    readouts, blocks = [], {}
+    across, up = np.zeros(len(where), complex), np.ones(len(where))  # Mx + i My, and Mz
+    readouts, blocks, pulses = [], {}, {}
 
-    def free(time, phase):
-        angle = 2 * np.pi * (off_hz * time + phase)
-        across = (m[:, 0] + 1j * m[:, 1]) * np.exp(-1j * angle - time / t2)
-        m[:, 0], m[:, 1] = across.real, across.imag
-        m[:, 2] = 1 - (1 - m[:, 2]) * np.exp(-time / t1)
+    def turn(areas, start, ends):
+        """Turning and T2 decay of each spin from `start` to each of `ends`."""
+        ends = np.atleast_1d(ends)
+        cycles = sum((area(ends) - area(start))[None, :] * where[:, i : i + 1] for i, area in enumerate(areas))
+        return np.exp(-2j * np.pi * (off_hz * (ends - start) + cycles) - (ends - start) / t2)
 
     for number in range(1, len(seq.block_events) + 1):
         duration = seq.block_durations[number]
         key = (duration, *seq.block_events[number])
-        if key not in blocks:
+        if key not in blocks:  # sequences repeat a few blocks many times
             block = seq.get_block(number)
-            blocks[key] = block, _turns(block, duration)
-        block, areas = blocks[key]
-
-        def phase(start, end, areas=areas):
-            return sum((area(end) - area(start)) * where[:, i] for i, area in enumerate(areas))
-
-        now = 0.0
-        rf, adc = getattr(block, "rf", None), getattr(block, "adc", None)
-        if rf is not None:
-            free(rf.delay, phase(0.0, rf.delay))
-            count = max(25, int(np.ceil(rf.shape_dur / step)))
-            dt = rf.shape_dur / count
-            times = (np.arange(count) + 0.5) * dt
-            wave = np.interp(times, rf.t, rf.signal.real) + 1j * np.interp(times, rf.t, rf.signal.imag)
-            # Spins here turn by exp(-i 2 pi f t), as in KomaMRI, so a pulse aimed at f must turn the same way.
-            wave = wave * np.exp(1j * (rf.phase_offset - 2 * np.pi * rf.freq_offset * times))
-            for sample, time in zip(wave, times, strict=True):
-                start = rf.delay + time - dt / 2
-                field = np.empty((len(where), 3))
-                field[:, 0], field[:, 1] = sample.real, sample.imag
-                field[:, 2] = off_hz + phase(start, start + dt) / dt
-                angle = np.linalg.norm(field, axis=1, keepdims=True)
-                axis = field / np.maximum(angle, 1e-12)
-                angle = angle * 2 * np.pi * dt
-                along = (axis * m).sum(axis=1, keepdims=True)
-                m[:] = m * np.cos(angle) - np.cross(axis, m) * np.sin(angle) + axis * along * (1 - np.cos(angle))
-                free_t2, free_t1 = np.exp(-dt / t2), np.exp(-dt / t1)
-                m[:, :2] *= free_t2
-                m[:, 2] = 1 - (1 - m[:, 2]) * free_t1
-            now = rf.delay + rf.shape_dur
-        elif adc is not None:
-            times = adc.delay + (np.arange(int(adc.num_samples)) + 0.5) * adc.dwell
-            samples = []
-            for time in times:
-                free(time - now, phase(now, time))
-                now = time
-                samples.append((m[:, 0] + 1j * m[:, 1]).mean())
-            receiver = adc.phase_offset - 2 * np.pi * adc.freq_offset * (times - adc.delay)
-            readouts.append(np.array(samples) * np.exp(-1j * receiver))
-        free(duration - now, phase(now, duration))
+            areas = _turns(block, duration)
+            rf, adc = getattr(block, "rf", None), getattr(block, "adc", None)
+            before = during = samples = None
+            now = 0.0
+            if rf is not None:
+                before = turn(areas, 0.0, rf.delay)[:, 0], np.exp(-rf.delay / t1)
+                same = (duration, *seq.block_events[number][2:5], rf.signal.tobytes(), rf.freq_offset, rf.delay)
+                if same not in pulses:  # RF spoiling changes only the phase, which is applied below
+                    pulses[same] = _pulse(rf, areas, where, t1, t2, off_hz, step)
+                during = *pulses[same], np.exp(1j * rf.phase_offset)
+                now = rf.delay + rf.shape_dur
+            elif adc is not None:
+                times = adc.delay + (np.arange(int(adc.num_samples)) + 0.5) * adc.dwell
+                receiver = adc.phase_offset - 2 * np.pi * adc.freq_offset * (times - adc.delay)
+                samples = turn(areas, 0.0, times) * np.exp(-1j * receiver)
+            blocks[key] = before, during, samples, turn(areas, now, duration)[:, 0], np.exp(-(duration - now) / t1)
+        before, during, samples, after, recovery = blocks[key]
+        if during is not None:
+            across, up = across * before[0], 1 - (1 - up) * before[1]
+            matrix, vector, phase = during
+            turned = across * np.conj(phase)
+            m = np.einsum("sij,sj->si", matrix, np.stack([turned.real, turned.imag, up], axis=1)) + vector
+            across, up = (m[:, 0] + 1j * m[:, 1]) * phase, m[:, 2]
+        elif samples is not None:
+            readouts.append(across @ samples / len(where))
+        across, up = across * after, 1 - (1 - up) * recovery
     return np.array(readouts)
 
 
@@ -114,14 +131,25 @@ def check(seq, fov, n, dark=None, tissue=(0.9, 0.05, 0.0), depths=(0.0,), expect
     peak = max(abs(rf.signal).max() for rf in pulses) / GAMMA_HZ_PER_UT
     line("peak B1", peak <= peak_ut * 1.01, f"{peak:.1f} of {peak_ut:g} microtesla")
 
-    # Where in k-space each sample lies, from the phase between spins one pixel apart. A short T2 leaves one pathway.
+    # Where in k-space the middle sample lies, from the phase between spins: one pixel apart to know which step, and
+    # eight pixels apart for precision. These spins relax fast enough to forget the shot before and to escape an
+    # inversion's null, but slowly enough to outlast the pulses and the echo time.
     pixel = fov / n
-    here, right, up = (play(seq, [p], 1.0, 0.012) for p in ((0, 0, 0), (pixel, 0, 0), (0, pixel, 0)))
-    kx = np.angle(right / here)[:, centre] * n / (2 * np.pi)
+    tr = sum(seq.block_durations.values()) / max(1, sum(rf.use == "excitation" for rf in pulses))
+    t2 = max(min(0.05, tr / 5), _echo_time(seq, 0, n) / 2)
+    here = play(seq, [(0, 0, 0)], t2, t2)[:, centre]
+
+    def steps(axis):
+        near, far = (
+            np.angle(play(seq, [np.eye(3)[axis] * pixel * d], t2, t2)[:, centre] / here) * n / (2 * np.pi * d)
+            for d in (1, 8)
+        )
+        return far + np.round((near - far) / (n / 8)) * (n / 8)
+
+    kx, lines = steps(0), steps(1)
     first = ", ".join(f"{abs(k):.2f}" for k in kx[:6])
     detail = f"sample {centre} of the first readouts lies {first} steps from k = 0 (more than 0.15 rings)"
     line("readout centre", np.median(abs(kx)) < 0.15, detail)
-    lines = np.angle(up / here)[:, centre] * n / (2 * np.pi)
     middle = int(np.argmin(abs(lines)))
     found = len(set(np.round(lines).astype(int) % n))
     line("phase encoding", found == n, f"{found} different lines of {n}")
@@ -140,7 +168,8 @@ def check(seq, fov, n, dark=None, tissue=(0.9, 0.05, 0.0), depths=(0.0,), expect
         line("dark tissue, other lines", worst < 0.05 * full, f"{worst / full:.1%} of full signal")
     else:
         signal = abs(play(seq, spins, *tissue))[:, centre] / spread(lines / n)
-        change = signal[0] / signal[-1] - 1
+        echoes = max(1, round(len(signal) / n))  # per line: compare the same echo of the first and last lines
+        change = signal[0] / signal[-echoes] - 1
         if not any(rf.use == "refocusing" for rf in pulses):  # an echo train changes from line to line by design
             line("steady from the first line", abs(change) < 0.1, f"first line {change:+.0%} against the last")
         if expected is not None:
