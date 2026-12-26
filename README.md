@@ -20,6 +20,20 @@ A sequence can pass `check_timing()`, give an image, and still be wrong. These f
 
 For learning and research only, not for clinical use.
 
+## Does it help?
+
+Claude Code wrote three new sequences from ordinary requests that mentioned no problem: a STIR at 3 T, a multi-echo gradient echo and a spin echo with fat saturation. Each was run twice per model, with and without the skill, and KomaMRI graded the result.
+
+| Runs that passed every check | With the skill | Without |
+| --- | --- | --- |
+| Claude Haiku 5.5 | **6 of 6** | 0 of 6 |
+| Claude Sonnet 5.6 | 5 of 6 | 5 of 6 |
+
+- The smaller model gained most. For Sonnet the test shows no clear difference: one run was better with the skill and one was worse.
+- In this test, runs with the skill took 17 minutes on average, against 6 without. The checker has since been made 28 times faster, and six further runs with the skill took 6 minutes on average.
+- One check wrongly failed a correct sequence made with the skill, and was corrected for both sides. Before that, Haiku had 5 of 6.
+- The author of the skill wrote the tasks and the checks, and 12 runs per side are few. [How it was tested](docs/evaluation.md).
+
 ## Check a sequence without an agent
 
 `check_sequence.py` is an ordinary Python file that needs only NumPy and PyPulseq:
@@ -36,7 +50,7 @@ FAULT readout centre: sample 32 of the first readouts lies 0.50, 0.50, ... steps
 FAULT dark tissue, centre line: 10.5% of full signal
 ```
 
-Its signals agree with KomaMRI within 0.001 for a STIR with a hard and an adiabatic inversion, a spoiled gradient echo and spectral fat saturation (26 December 2026).
+A check of a 64-line scan takes about a second. The signals agree with KomaMRI within 0.001 for a STIR with a hard and an adiabatic inversion, a spoiled gradient echo and spectral fat saturation (26 December 2026).
 
 ## Install
 
