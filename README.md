@@ -2,6 +2,10 @@
 
 An agent skill for building MRI pulse sequences with [PyPulseq](https://github.com/imr-framework/pypulseq) and simulating them with [KomaMRI](https://github.com/JuliaHealth/KomaMRI.jl) from Python.
 
+![Two simulated STIR images of a synthetic leg. With a hard inversion pulse, fat is bright and ghost rings cross the image. With an adiabatic pulse, fat is dark and the rings are gone.](docs/stir_stripes.png)
+
+The same simulated STIR scan twice, on the same brightness scale. Only the inversion pulse differs: a hard pulse leaves fat signal and ghost rings, and an adiabatic pulse removes them. [`docs/stir_stripes.py`](docs/stir_stripes.py) makes the picture.
+
 | Skill | What it does |
 | --- | --- |
 | [`mri-bloch-simulation`](skills/mri-bloch-simulation/SKILL.md) | Plans, builds and checks sequences, and finds the cause of ringing, stripes, bright fat and spoilers that do nothing |

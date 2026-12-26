@@ -9,9 +9,9 @@ GAMMA_HZ_PER_UT = 42.577
 FAT_HZ = -220.0  # at 1.5 T
 
 
-def bloch(b1_hz, dt, off_hz, t1, t2):
-    """Magnetization after an RF waveform (complex, Hz), starting from equilibrium."""
-    m = np.array([0.0, 0.0, 1.0])
+def bloch(b1_hz, dt, off_hz, t1, t2, start=(0.0, 0.0, 1.0)):
+    """Magnetization after an RF waveform (complex, Hz), starting from equilibrium unless `start` is given."""
+    m = np.array(start, float)
     for sample in b1_hz:
         b = np.array([sample.real, sample.imag, off_hz]) * 2 * np.pi * dt
         angle = np.linalg.norm(b)
